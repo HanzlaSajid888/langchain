@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from langchain_core.tools import tool
@@ -28,29 +29,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-llm = ChatGoogleGenerativeAI(model="gemini-3.6-flash")
+# Groq as primary, Gemini as fallback (as per user request to keep Gemini alive)
+gemini_llm = ChatGoogleGenerativeAI(model="gemini-3.6-flash")
+try:
+    groq_llm = ChatGroq(model="qwen/qwen3.6-27b")
+    llm = groq_llm.with_fallbacks([gemini_llm])
+except Exception:
+    llm = gemini_llm
 
 # ---------- Database Setup ----------
 conn = sqlite3.connect("chat_history.db", check_same_thread=False)
 cursor = conn.cursor()
+# We use vault_records instead of the old messages table
 cursor.execute("""
-    CREATE TABLE IF NOT EXISTS messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT,
-        sender TEXT,
-        message TEXT,
-        timestamp TEXT
+    CREATE TABLE IF NOT EXISTS vault_records (
+        id TEXT PRIMARY KEY,
+        type TEXT,
+        date TEXT,
+        title TEXT,
+        subtitle TEXT,
+        snippet TEXT,
+        tags TEXT,
+        content TEXT
     )
 """)
 conn.commit()
 
-
-def save_message(session_id, sender, message):
-    cursor.execute(
-        "INSERT INTO messages (session_id, sender, message, timestamp) VALUES (?, ?, ?, ?)",
-        (session_id, sender, message, datetime.now().isoformat())
-    )
-    conn.commit()
 
 
 # ---------- RAG Setup (existing general knowledge base — untouched) ----------
@@ -271,12 +275,15 @@ class CaseBrief(BaseModel):
     ))
 
 
-case_brief_llm = llm.with_structured_output(CaseBrief)
-
-
 # ---------- Bind tools to the LLM ----------
 tools = [get_weather, search_document, search_law_document, generate_case_brief]
-llm_with_tools = llm.bind_tools(tools)
+
+try:
+    case_brief_llm = groq_llm.with_structured_output(CaseBrief).with_fallbacks([gemini_llm.with_structured_output(CaseBrief)])
+    llm_with_tools = groq_llm.bind_tools(tools).with_fallbacks([gemini_llm.bind_tools(tools)])
+except Exception:
+    case_brief_llm = gemini_llm.with_structured_output(CaseBrief)
+    llm_with_tools = gemini_llm.bind_tools(tools)
 
 tool_map = {
     "get_weather": get_weather,
@@ -331,7 +338,24 @@ async def upload_document(file: UploadFile = File(...)):
 def chat(request: ChatRequest):
     user_input = request.message
     session_id = request.session_id
-    save_message(session_id, "user", user_input)
+
+    # --- FAST PATH OPTIMIZATION ---
+    # The LLM is very slow (takes ~55s per call). To prevent 2-minute delays,
+    # we use a fast-path regex to detect obvious law questions and skip the first LLM call.
+    law_keywords = [r"\barticle\b", r"\bsection\b", r"\bkya hai\b", r"\bconstitution\b", r"\blaw\b", r"\bppc\b", r"\bcrpc\b", r"\bcpc\b"]
+    is_law_query = any(re.search(kw, user_input.lower()) for kw in law_keywords)
+    is_case_brief = any(re.search(kw, user_input.lower()) for kw in [r"\bcase\b", r"\bbrief\b", r"\bsummarize\b"])
+
+    if is_law_query and not is_case_brief:
+        tool_result = search_law_document.invoke({"query": user_input})
+        final_prompt = f"""The user asked: {user_input}
+Tool used: search_law_document
+Tool result: {tool_result}
+
+Give a short, clear answer to the user based on this result. If the tool used was search_law_document, cite the Article/Section number in your answer."""
+        final_response = llm.invoke(final_prompt)
+        reply = (final_response.content if isinstance(final_response.content, str) else final_response.content[0].get("text", ""))
+        return {"reply": reply}
 
     # Step 1: LLM decides if a tool is needed (system prompt sets identity + tool-use rules)
     ai_response = llm_with_tools.invoke([
@@ -350,34 +374,29 @@ def chat(request: ChatRequest):
 
         if tool_name == "generate_case_brief":
             if tool_result == "___NO_CASE_DATA___":
-                # Hybrid fallback: no verified data for this case, so let the LLM answer from its own
-                # knowledge, but clearly label it as unverified so students don't mistake it for RAG output.
+                # Hybrid fallback
                 fallback_prompt = f"""The user asked for a case brief on: {user_input}
 You don't have this case in your verified document database. Using your own general knowledge, generate
 a case brief with Facts, Issue, Holding, and Reasoning sections for this case, if you recognize it.
 If you don't recognize this case at all, say so honestly instead of guessing."""
                 fallback_response = llm.invoke(fallback_prompt)
-                fallback_text = fallback_response.content[0]['text']
+                fallback_text = (fallback_response.content if isinstance(fallback_response.content, str) else fallback_response.content[0].get("text", ""))
                 reply = ("⚠️ Note: This case isn't in my verified document database yet — the following is "
                           "from general AI knowledge and has NOT been verified against an official source. "
                           "Please confirm independently before relying on it.\n\n" + fallback_text)
-                save_message(session_id, "bot", reply)
                 return {"reply": reply}
 
-            # Structured output via Pydantic — the LLM is forced to return exactly these 4 fields,
-            # instead of trusting it to follow a plain-text formatting instruction.
+            # Structured output via Pydantic
             brief_prompt = f"""The user asked for a case brief on: {user_input}
 Retrieved context:
 {tool_result}
 
-Fill in the case brief fields based ONLY on this context. Do not use outside knowledge, even if you
-recognize the case from your own training."""
+Fill in the case brief fields based ONLY on this context. Do not use outside knowledge."""
             brief = case_brief_llm.invoke(brief_prompt)
             reply = (f"**Facts:** {brief.facts}\n\n"
                      f"**Issue:** {brief.issue}\n\n"
                      f"**Holding:** {brief.holding}\n\n"
                      f"**Reasoning:** {brief.reasoning}")
-            save_message(session_id, "bot", reply)
             return {"reply": reply}
 
         final_prompt = f"""The user asked: {user_input}
@@ -386,39 +405,70 @@ Tool result: {tool_result}
 
 Give a short, clear answer to the user based on this result. If the tool used was search_law_document, cite the Article/Section number in your answer."""
         final_response = llm.invoke(final_prompt)
-        reply = final_response.content[0]['text']
-        save_message(session_id, "bot", reply)
+        reply = (final_response.content if isinstance(final_response.content, str) else final_response.content[0].get("text", ""))
         return {"reply": reply}
 
     # No tool needed, LLM answered directly
-    reply = ai_response.content[0]['text'] if ai_response.content else "..."
-    save_message(session_id, "bot", reply)
+    reply = (ai_response.content if isinstance(ai_response.content, str) else ai_response.content[0].get("text", "")) if ai_response.content else "..."
     return {"reply": reply}
 
 
-# ---------- Sessions List Endpoint ----------
-@app.get("/sessions")
-def get_sessions():
-    cursor.execute("""
-        SELECT session_id, MIN(message) as first_message, MIN(timestamp) as started_at
-        FROM messages
-        WHERE sender = 'user'
-        GROUP BY session_id
-        ORDER BY started_at DESC
-    """)
-    rows = cursor.fetchall()
-    return {"sessions": [{"session_id": r[0], "title": r[1][:40], "started_at": r[2]} for r in rows]}
+import json
 
+class VaultRecordModel(BaseModel):
+    id: str
+    type: str
+    date: str
+    title: str
+    subtitle: str
+    snippet: str
+    tags: List[str]
+    content: str
 
-# ---------- Specific Session History Endpoint ----------
-@app.get("/history/{session_id}")
-def get_history(session_id: str):
-    cursor.execute(
-        "SELECT sender, message, timestamp FROM messages WHERE session_id = ? ORDER BY id ASC",
-        (session_id,)
-    )
+@app.get("/vault")
+def get_vault_records():
+    cursor.execute("SELECT id, type, date, title, subtitle, snippet, tags, content FROM vault_records ORDER BY date DESC")
     rows = cursor.fetchall()
-    return {"history": [{"sender": r[0], "message": r[1], "timestamp": r[2]} for r in rows]}
+    records = []
+    for r in rows:
+        records.append({
+            "id": r[0],
+            "type": r[1],
+            "date": r[2],
+            "title": r[3],
+            "subtitle": r[4],
+            "snippet": r[5],
+            "tags": json.loads(r[6]),
+            "content": r[7]
+        })
+    return {"records": records}
+
+@app.post("/vault")
+def save_vault_record(record: VaultRecordModel):
+    # Upsert logic
+    cursor.execute("SELECT id FROM vault_records WHERE id = ?", (record.id,))
+    exists = cursor.fetchone()
+    tags_str = json.dumps(record.tags)
+    
+    if exists:
+        cursor.execute("""
+            UPDATE vault_records 
+            SET type = ?, date = ?, title = ?, subtitle = ?, snippet = ?, tags = ?, content = ?
+            WHERE id = ?
+        """, (record.type, record.date, record.title, record.subtitle, record.snippet, tags_str, record.content, record.id))
+    else:
+        cursor.execute("""
+            INSERT INTO vault_records (id, type, date, title, subtitle, snippet, tags, content)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (record.id, record.type, record.date, record.title, record.subtitle, record.snippet, tags_str, record.content))
+    conn.commit()
+    return {"status": "success"}
+
+@app.delete("/vault/{record_id}")
+def delete_vault_record(record_id: str):
+    cursor.execute("DELETE FROM vault_records WHERE id = ?", (record_id,))
+    conn.commit()
+    return {"status": "success"}
 
 
 # ======================================================================
@@ -429,6 +479,7 @@ def get_history(session_id: str):
 
 class MootCourtState(TypedDict):
     topic: str
+    student_role: str              # "Petitioner" or "Respondent"
     history: List[dict]            # [{"role": "student"|"bot", "text": ...}]
     last_student_argument: str
     retrieved_context: str
@@ -448,8 +499,12 @@ def retrieve_node(state: MootCourtState) -> MootCourtState:
 
 def generate_node(state: MootCourtState) -> MootCourtState:
     history_text = "\n".join([f"{h['role']}: {h['text']}" for h in state["history"]]) or "(practice just starting)"
-    prompt = f"""You are acting as opposing counsel in a moot court practice session for a Pakistani law
-student. Topic: {state['topic']}
+    
+    # AI plays the opposite role of the student
+    ai_role = "Respondent" if state["student_role"] == "Petitioner" else "Petitioner"
+    
+    prompt = f"""You are acting as the opposing counsel ({ai_role}) in a moot court practice session for a Pakistani law
+student (who is the {state['student_role']}). Topic: {state['topic']}
 
 Conversation so far:
 {history_text}
@@ -459,10 +514,10 @@ know more about this topic):
 {state['retrieved_context']}
 
 Ask ONE sharp cross-question challenging the student's last point, grounded strictly in the retrieved law
-above. If the retrieved content isn't clearly relevant to the topic, ask a general clarifying question about
+above. Argue fiercely from the perspective of the {ai_role}. If the retrieved content isn't clearly relevant to the topic, ask a general clarifying question about
 the topic instead of inventing legal specifics that aren't in the retrieved text."""
     response = llm.invoke(prompt)
-    state["counter_question"] = response.content[0]['text']
+    state["counter_question"] = (response.content if isinstance(response.content, str) else response.content[0].get("text", ""))
     return state
 
 
@@ -481,17 +536,22 @@ moot_court_sessions: dict = {}
 class MootCourtStartRequest(BaseModel):
     topic: str
     session_id: str
+    student_role: str
 
 
 class MootCourtRespondRequest(BaseModel):
     session_id: str
     argument: str
 
+class MootCourtHintRequest(BaseModel):
+    topic: str
+
 
 @app.post("/moot-court/start")
 def start_moot_court(request: MootCourtStartRequest):
     state: MootCourtState = {
         "topic": request.topic,
+        "student_role": request.student_role,
         "history": [],
         "last_student_argument": "",
         "retrieved_context": "",
@@ -516,3 +576,16 @@ def respond_moot_court(request: MootCourtRespondRequest):
     result["history"].append({"role": "bot", "text": result["counter_question"]})
     moot_court_sessions[request.session_id] = result
     return {"question": result["counter_question"]}
+
+@app.post("/moot-court/hint")
+def moot_court_hint(request: MootCourtHintRequest):
+    docs = law_vectorstore.similarity_search(request.topic, k=2)
+    context = "\n\n".join([d.page_content for d in docs])
+    
+    prompt = f"""You are a helpful law professor. The student is practicing a moot court case on the topic: '{request.topic}'.
+Provide ONE short sentence giving a hint about a relevant legal case, article, or section based ONLY on this context:
+{context}
+Keep it very brief (1 sentence). Do not give the full answer, just a gentle pointer."""
+    
+    response = llm.invoke(prompt)
+    return {"hint": (response.content if isinstance(response.content, str) else response.content[0].get("text", ""))}
