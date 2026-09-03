@@ -316,21 +316,56 @@ class ChatRequest(BaseModel):
     session_id: str
 
 
+from fastapi import BackgroundTasks
+import pytesseract
+from pdf2image import convert_from_path
+from langchain_community.document_loaders import Docx2txtLoader, TextLoader
+
+def process_pdf_background(file_path: str, filename: str):
+    filename_lower = filename.lower()
+    if filename_lower.endswith('.docx'):
+        loader = Docx2txtLoader(file_path)
+        pages = loader.load()
+        print(f"DOCX file detected for {filename}.")
+    elif filename_lower.endswith('.txt'):
+        loader = TextLoader(file_path, encoding='utf-8')
+        pages = loader.load()
+        print(f"TXT file detected for {filename}.")
+    else:
+        # Default to PDF
+        loader = PyPDFLoader(file_path)
+        pages = loader.load()
+        
+        # Check if first page has almost no text (Scanned PDF)
+        if len(pages) > 0 and len(pages[0].page_content.strip()) < 50:
+            print(f"Scanned PDF detected for {filename}. Starting OCR (this may take a few minutes)...")
+            pages = []
+            # Specify poppler path downloaded earlier, specify tesseract path
+            pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+            images = convert_from_path(file_path, poppler_path=r"C:\poppler\poppler-24.02.0\Library\bin")
+            for i, img in enumerate(images):
+                text = pytesseract.image_to_string(img)
+                pages.append(Document(page_content=text, metadata={"source": filename, "page": i}))
+        else:
+            print(f"Text-based PDF detected for {filename}.")
+        
+    new_chunks = splitter.split_documents(pages)
+    vectorstore.add_documents(new_chunks)
+    print(f"Finished processing {filename}. {len(new_chunks)} chunks added.")
+
+
 # ---------- Upload Endpoint ----------
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), background_tasks: BackgroundTasks = BackgroundTasks()):
     file_path = f"uploaded_{file.filename}"
 
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    new_loader = PyPDFLoader(file_path)
-    new_pages = new_loader.load()
-    new_chunks = splitter.split_documents(new_pages)
+    # Process file in background to avoid browser timeout
+    background_tasks.add_task(process_pdf_background, file_path, file.filename)
 
-    vectorstore.add_documents(new_chunks)
-
-    return {"message": f"{file.filename} uploaded and added to knowledge base ({len(new_chunks)} chunks)."}
+    return {"message": f"{file.filename} uploaded. OCR and processing started in background."}
 
 
 # ---------- Chat Endpoint ----------
